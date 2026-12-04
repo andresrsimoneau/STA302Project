@@ -1,0 +1,633 @@
+---
+title: "Usual family income and term-life coverage by listed-child status"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    code_folding: hide
+---
+
+## Question and sample
+
+```{r setup}
+# Knit to HTML in RStudio with rmarkdown, knitr, and dplyr installed.
+# In the repository, use SCFP2022.csv and the full SCF extract (CSV or ZIP).
+# For course copies, keep the original CSVs here or in ../OneDrive data.
+knitr::opts_chunk$set(
+  message = FALSE, warning = TRUE, fig.width = 10, fig.height = 6, dpi = 95
+)
+library(dplyr)
+
+life_file <- "p22i6-original.csv"
+summary_file <- "SCFP2022.csv"
+
+if (file.exists(summary_file) && !file.exists(life_file)) {
+  life_file <- "SCF_full_unedited.csv"
+  full_archive <- "SCF_full_unedited.csv.zip"
+  if (!file.exists(life_file) && file.exists(full_archive)) {
+    archive_dir <- tempfile("sta302-scf-")
+    unzip(full_archive, files = life_file, exdir = archive_dir)
+    life_file <- file.path(archive_dir, life_file)
+  }
+}
+
+if (!all(file.exists(c(life_file, summary_file)))) {
+  life_file <- file.path("..", "OneDrive data", "p22i6-original.csv")
+  summary_file <- file.path("..", "OneDrive data", "SCFP2022.csv")
+}
+if (!all(file.exists(c(life_file, summary_file)))) {
+  stop("Knit from the repository or place p22i6-original.csv and SCFP2022.csv beside this Rmd or in ../OneDrive data.")
+}
+```
+
+```{r read-scf-inputs}
+
+# Import the policy flag and coverage amount from the full public extract.
+life_fields <- c("y1", "yy1", "x4002", "x4003")
+life_header <- names(read.csv(life_file, nrows = 0))
+life_types <- ifelse(life_header %in% life_fields, "numeric", "NULL")
+life_data <- read.csv(life_file, colClasses = life_types)
+term_insured <- filter(life_data, x4002 == 1, x4003 > 0)
+
+# The summary extract supplies the predictors.
+scf_summary <- read.csv(summary_file)
+names(scf_summary) <- tolower(names(scf_summary))
+
+# Join on the record ID (y1) and family ID (yy1). The last digit of y1
+# identifies the implicate. Keeping implicate 1 gives one row per family.
+join_ids <- c("y1", "yy1")
+stopifnot(!anyDuplicated(life_data[join_ids]), !anyDuplicated(scf_summary[join_ids]))
+implicate_1 <- left_join(term_insured, scf_summary, by = join_ids) %>%
+  filter(y1 %% 10 == 1)
+```
+
+```{r prepare-analysis-sample}
+# Convert term coverage to the 2025-dollar basis of the summary extract.
+# Price indices are from the Federal Reserve's SCF summary extract program.
+scf_price_index_2022 <- 4376
+scf_price_index_2025 <- 4789
+coverage_to_2025 <- scf_price_index_2025 / scf_price_index_2022
+
+analysis_data <- implicate_1 %>%
+  mutate(
+    term_coverage_2025 = x4003 * coverage_to_2025,
+    normal_income_c = norminc / 100000 - 1,
+    debt_100k = debt / 100000,
+    assets_100k = (fin - cashli) / 100000,
+    age_c = (age - 50) / 10,
+
+    children = factor(
+      ifelse(kids > 0, "Yes", "No"),
+      levels = c("No", "Yes")
+    ),
+
+    partnered = factor(
+      ifelse(married == 1, "Yes", "No"),
+      levels = c("No", "Yes")
+    ),
+
+    homeowner = factor(
+      ifelse(hhouses == 1, "Yes", "No"),
+      levels = c("No", "Yes")
+    ),
+
+    # EDCL 4 = bachelor's degree or higher; 1-3 = below bachelor's.
+    education = factor(
+      ifelse(edcl == 4, "Bachelor+", "Below bachelor"),
+      levels = c("Below bachelor", "Bachelor+")
+    ),
+
+    # OCCAT2: 1-3 are occupation groups; 4 means not working.
+    employment = factor(
+      ifelse(occat2 == 4, "Not working", "Working"),
+      levels = c("Not working", "Working")
+    )
+  )
+
+analysis_data <- as.data.frame(analysis_data)
+stopifnot(
+  nrow(analysis_data) == 2048L,
+  !anyDuplicated(analysis_data$yy1),
+  all(analysis_data$term_coverage_2025 > 0),
+  all(analysis_data$norminc >= 0),
+  all(analysis_data$debt_100k >= 0),
+  all(analysis_data$assets_100k >= 0)
+)
+rownames(analysis_data) <- analysis_data$yy1
+```
+
+## Model specifications
+
+```{r fit-models}
+# Center both income transformations at $100,000. The asset offset is
+# $1 expressed in units of $100,000. Both offsets allow zeros in logs.
+analysis_data <- transform(
+  analysis_data,
+  log_coverage = log(term_coverage_2025),
+  log_income_c = log((norminc + 1000) / 101000),
+  cube_income_c = (norminc / 100000)^(1 / 3) - 1,
+  sqrt_debt = sqrt(debt_100k),
+  log_assets = log(assets_100k + 1 / 100000)
+)
+
+baseline_model <- lm(
+  term_coverage_2025 ~ normal_income_c * children + debt_100k +
+    partnered + age_c + assets_100k + education + employment + homeowner,
+  data = analysis_data,
+  na.action = na.fail
+)
+
+final_model <- lm(
+  log_coverage ~ log_income_c * children + sqrt_debt + log_assets + age_c +
+    I(age_c^2) + partnered + education + employment + homeowner,
+  data = analysis_data,
+  na.action = na.fail
+)
+
+# Change only the income transformation and its interaction with children.
+sensitivity_model <- update(
+  final_model, . ~ . - log_income_c * children + cube_income_c * children
+)
+stopifnot(
+  identical(rownames(model.frame(final_model)), rownames(model.frame(sensitivity_model))),
+  final_model$rank == 12L,
+  sensitivity_model$rank == 12L
+)
+```
+
+```{r geometric-coverage-contrasts}
+coverage_ratios <- function(fit) {
+  # Create the four income-by-child-status profiles. Other covariates
+  # enter additively, so holding them fixed makes them cancel in each contrast.
+  profiles <- analysis_data[rep(1, 4), , drop = FALSE]
+  income <- rep(c(50000, 100000), each = 2)
+  profiles$log_income_c <- log((income + 1000) / 101000)
+  profiles$cube_income_c <- (income / 100000)^(1 / 3) - 1
+  profiles$children <- factor(rep(c("No", "Yes"), 2), levels = c("No", "Yes"))
+  design <- model.matrix(
+    delete.response(terms(fit)), profiles, contrasts.arg = fit$contrasts
+  )
+  income_no_children <- design[3, ] - design[1, ]
+  income_listed_children <- design[4, ] - design[2, ]
+  contrasts <- rbind(
+    "Income 100k / 50k, no children" = income_no_children,
+    "Income 100k / 50k, listed children" = income_listed_children,
+    "Children / none at 50k" = design[2, ] - design[1, ],
+    "Children / none at 100k" = design[4, ] - design[3, ],
+    "Ratio of income ratios" = income_listed_children - income_no_children
+  )
+  estimate <- drop(contrasts %*% coef(fit))
+  se <- sqrt(diag(contrasts %*% vcov(fit) %*% t(contrasts)))
+  margin <- qt(.975, df.residual(fit)) * se
+  data.frame(
+    ratio = exp(estimate),
+    lower = exp(estimate - margin),
+    upper = exp(estimate + margin)
+  )
+}
+```
+
+## Sample evidence
+
+```{r sample-summary}
+sample_summary <- function(amount) {
+  c(mean = mean(amount), median = median(amount),
+    p99 = unname(quantile(amount, .99)), max = max(amount))
+}
+amounts <- analysis_data[c("norminc", "term_coverage_2025")]
+knitr::kable(
+  t(vapply(amounts, sample_summary, numeric(4))),
+  digits = 0,
+  caption = "Table 1. Income and coverage in 2025 USD. The upper tail raises both means."
+)
+with(analysis_data, table(
+  children, cut(norminc, c(45000, 55000, 90000, 110000), right = FALSE)
+))
+```
+
+## Baseline and transformation decisions
+
+### Candidate transformations
+
+```{r compare-transformations}
+# Use residual plots to compare dollar and log coverage. Log coverage reduces
+# changes in residual spread. The age square addresses residual curvature.
+# Shifted-log income gave a flatter high-income residual pattern. Cube-root
+# income is a sensitivity check. The offsets and square-root debt retain zeros.
+transformation_data <- transform(
+  analysis_data,
+  root_income = sqrt(norminc / 1e5) - 1,
+  income1 = log((norminc + 1) / 100001),
+  income100 = log((norminc + 100) / 100100)
+)
+
+# Each row defines one formula on the same families. AIC is reported only
+# for candidates whose response is log coverage.
+specs <- read.csv(text = "id,response,income,debt,assets,quadratic
+working,log_coverage,root_income,sqrt_debt,log_assets,FALSE
+age_quadratic,log_coverage,root_income,sqrt_debt,log_assets,TRUE
+assets_sqrt,log_coverage,root_income,sqrt_debt,sqrt(assets_100k),TRUE
+assets_cube,log_coverage,root_income,sqrt_debt,I(assets_100k^(1/3)),TRUE
+assets_log_cent,log_coverage,root_income,sqrt_debt,log(assets_100k+1e-7),TRUE
+assets_log_100,log_coverage,root_income,sqrt_debt,log(assets_100k+0.001),TRUE
+income_cube,log_coverage,cube_income_c,sqrt_debt,log_assets,TRUE
+income_log_dollar,log_coverage,income1,sqrt_debt,log_assets,TRUE
+debt_cube,log_coverage,root_income,I(debt_100k^(1/3)),log_assets,TRUE
+debt_log_dollar,log_coverage,root_income,log(debt_100k+1e-5),log_assets,TRUE
+response_cube,I((term_coverage_2025/1e5)^(1/3)),root_income,sqrt_debt,log_assets,TRUE
+response_sqrt,sqrt(term_coverage_2025/1e5),root_income,sqrt_debt,log_assets,TRUE
+income_flexible,log_coverage,(root_income+normal_income_c),sqrt_debt,log_assets,TRUE
+log_response_only,log_coverage,normal_income_c,debt_100k,assets_100k,FALSE
+log_response_assets,log_coverage,normal_income_c,debt_100k,log_assets,FALSE
+sqrt_income,log_coverage,root_income,debt_100k,log_assets,FALSE
+shifted_log_income,log_coverage,income1,debt_100k,log_assets,FALSE
+sqrt_debt,log_coverage,normal_income_c,sqrt_debt,log_assets,FALSE
+shifted_log_debt,log_coverage,normal_income_c,log(debt_100k+1e-5),log_assets,FALSE
+shifted_log_income_sqrt_debt,log_coverage,income1,sqrt_debt,log_assets,FALSE
+raw_quadratic,term_coverage_2025,root_income,sqrt_debt,log_assets,TRUE
+linear_income,log_coverage,normal_income_c,sqrt_debt,log_assets,TRUE
+income_log_100,log_coverage,income100,sqrt_debt,log_assets,TRUE
+income_log_1000,log_coverage,log_income_c,sqrt_debt,log_assets,TRUE
+linear_debt,log_coverage,root_income,debt_100k,log_assets,TRUE
+linear_assets,log_coverage,root_income,sqrt_debt,assets_100k,TRUE
+cube_asset_cent,log_coverage,cube_income_c,sqrt_debt,log(assets_100k+1e-7),TRUE
+cube_asset_100,log_coverage,cube_income_c,sqrt_debt,log(assets_100k+0.001),TRUE
+log1000_asset_cent,log_coverage,log_income_c,sqrt_debt,log(assets_100k+1e-7),TRUE
+log1000_asset_100,log_coverage,log_income_c,sqrt_debt,log(assets_100k+0.001),TRUE
+log1000_cube_assets,log_coverage,log_income_c,sqrt_debt,I(assets_100k^(1/3)),TRUE
+log1000_linear_age,log_coverage,log_income_c,sqrt_debt,log_assets,FALSE
+log1000_cube_debt,log_coverage,log_income_c,I(debt_100k^(1/3)),log_assets,TRUE
+log1000_raw,term_coverage_2025,log_income_c,sqrt_debt,log_assets,TRUE
+log1000_response_sqrt,sqrt(term_coverage_2025/1e5),log_income_c,sqrt_debt,log_assets,TRUE
+log1000_response_cube,I((term_coverage_2025/1e5)^(1/3)),log_income_c,sqrt_debt,log_assets,TRUE",
+  stringsAsFactors = FALSE
+)
+
+transformation_evidence <- function(spec) {
+  predictors <- c(
+    paste(spec$income, "* children"), spec$debt, spec$assets, "age_c",
+    if (spec$quadratic) "I(age_c^2)",
+    "partnered", "education", "employment", "homeowner"
+  )
+  fit <- lm(
+    reformulate(predictors, response = spec$response),
+    data = transformation_data,
+    na.action = na.fail
+  )
+  residuals <- rstandard(fit)
+  data.frame(
+    candidate = spec$id,
+    log_AIC = if (spec$response == "log_coverage") AIC(fit) else NA_real_,
+    negative_fits = sum(fitted(fit) < 0),
+    extreme = sum(abs(residuals) > 4),
+    zero_income = max(abs(residuals[transformation_data$norminc == 0])),
+    zero_assets = max(abs(residuals[transformation_data$assets_100k == 0])),
+    max_leverage = max(hatvalues(fit)),
+    max_Cook = max(cooks.distance(fit))
+  )
+}
+transformation_results <- lapply(seq_len(nrow(specs)), function(i) {
+  transformation_evidence(specs[i, ])
+})
+knitr::kable(
+  do.call(rbind, transformation_results), digits = 3,
+  caption = "Table 2. Matched transformation checks. Extreme denotes |standardized residual| > 4."
+)
+```
+
+### Matched diagnostic evidence
+
+```{r matched-panels, fig.cap="Figure 1. With primary predictors fixed, the log response reduces the change in spread across the fitted range. The age-square check uses the same log response and remaining predictors."}
+par(mfrow = c(2, 3), mar = c(4, 4, 2, 1))
+responses <- c(
+  "Dollar coverage" = "term_coverage_2025",
+  "Square-root coverage" = "sqrt(term_coverage_2025)",
+  "Cube-root coverage" = "I(term_coverage_2025^(1/3))",
+  "Log coverage" = "log_coverage"
+)
+for (label in names(responses)) {
+  response_fit <- update(final_model, as.formula(paste(responses[[label]], "~ .")))
+  plot(
+    response_fit, which = 3, id.n = 0, sub.caption = "", caption = rep(label, 6),
+    main = "", pch = 16, cex = .4, col = "#25496670"
+  )
+}
+age_fits <- list(
+  "Linear age" = update(final_model, . ~ . - I(age_c^2)),
+  "Age plus age squared" = final_model
+)
+for (label in names(age_fits)) {
+  residuals <- rstandard(age_fits[[label]])
+  plot(
+    analysis_data$age, residuals, pch = 16, cex = .4, col = "#25496670",
+    main = label, xlab = "Age (years)", ylab = "Standardized residual"
+  )
+  abline(h = 0, lty = 2)
+  lines(lowess(analysis_data$age, residuals), col = "#A5481B", lwd = 2)
+}
+```
+
+```{r asset-offsets}
+offset_check <- function(offset_usd) {
+  offset_data <- transform(analysis_data, log_assets = log(assets_100k + offset_usd / 1e5))
+  offset_fit <- update(final_model, data = offset_data)
+
+  # Predict coverage for one fixed profile with zero financial assets.
+  profile <- offset_data[1, , drop = FALSE]
+  profile$log_assets <- log(offset_usd / 1e5)
+  profile$log_income_c <- 0
+  profile$age_c <- 0
+  profile$sqrt_debt <- sqrt(median(offset_data$debt_100k))
+  for (term in c("children", "partnered", "education", "employment", "homeowner")) {
+    categories <- levels(offset_data[[term]])
+    profile[[term]] <- factor(categories[1], levels = categories)
+  }
+  c(
+    offset_USD = offset_usd,
+    ratio = coverage_ratios(offset_fit)["Ratio of income ratios", "ratio"],
+    geometric_coverage_at_zero_assets = unname(exp(predict(offset_fit, profile)))
+  )
+}
+knitr::kable(
+  t(vapply(c(.01, 1, 100), offset_check, numeric(3))), digits = 4,
+  caption = "Asset-offset sensitivity. The coverage level uses zero assets, reference categories, age 50, median debt and $100,000 usual income."
+)
+```
+
+## Manual selection and diagnostic checks
+
+```{r diagnostic-functions}
+plot_diagnostics <- function(fit, data, label) {
+  old <- par(mfrow = c(2, 3), mar = c(4, 4, 2.5, 1), oma = c(0, 0, 2, 0))
+  on.exit(par(old))
+  for (which_plot in c(1, 2, 3, 5)) {
+    plot(fit, which = which_plot, id.n = 0, ask = FALSE, sub.caption = "",
+         pch = 16, cex = .45, col = "#24496765")
+  }
+  residuals <- rstandard(fit)
+  for (child_status in levels(data$children)) {
+    in_group <- data$children == child_status
+    income_axis <- log10(1 + data$norminc[in_group] / 1000)
+    plot(income_axis, residuals[in_group], pch = 16, cex = .45, col = "#24496765",
+         main = paste("Listed children:", child_status), xlab = "Usual income (2025 USD)",
+         ylab = "Standardized residual", xaxt = "n")
+    ticks <- c(0, 5e4, 5e5, 5e6, 5e7)
+    axis(1, at = log10(1 + ticks / 1000), labels = c("0", "50k", "500k", "5M", "50M"))
+    abline(h = 0, lty = 2)
+    lines(lowess(income_axis, residuals[in_group]), col = "#A5481B", lwd = 2)
+  }
+  mtext(label, outer = TRUE, font = 2)
+}
+```
+
+```{r fit-manual-omissions}
+# Compare matched control omissions while keeping the research interaction.
+# Every omission increased AIC. Removing homeownership had the smallest AIC
+# increase and did not improve diagnostics, so we retained all controls.
+controls <- c("log_assets", "partnered", "education", "employment", "homeowner")
+omissions <- setNames(lapply(controls, function(term) {
+  update(final_model, as.formula(paste(". ~ . -", term)))
+}), controls)
+fits <- c(list(Full = final_model), omissions)
+full_sample_ids <- rownames(model.frame(final_model))
+same_families <- function(fit) identical(rownames(model.frame(fit)), full_sample_ids)
+stopifnot(all(vapply(fits, same_families, logical(1))))
+
+diagnostics <- function(fit) {
+  residuals <- rstandard(fit)
+  leverage <- hatvalues(fit)
+  cook <- cooks.distance(fit)
+  c(
+    n = nobs(fit),
+    min_r = min(residuals),
+    max_r = max(residuals),
+    extreme = sum(abs(residuals) > 4),
+    high_leverage = sum(leverage > 2 * fit$rank / nobs(fit)),
+    max_Cook = max(cook),
+    Cook_flags = sum(cook > qf(.5, fit$rank, df.residual(fit)))
+  )
+}
+diagnostic_fits <- c(list(Baseline = baseline_model), fits)
+knitr::kable(
+  t(vapply(diagnostic_fits, diagnostics, numeric(7))), digits = 3,
+  caption = "Table 3. Assumption and influence checks. Row names identify omitted terms after Full."
+)
+```
+
+```{r diagnostic-panels, fig.show="hold", fig.cap="Figure 2. Residual form, Q–Q tails, spread, leverage and residuals by child status. Income panels show the full range on a shifted log axis."}
+plot_diagnostics(baseline_model, analysis_data, "Part 1 baseline in dollars")
+for (name in names(fits)) {
+  label <- if (name == "Full") "Selected full model" else paste("Omit", name)
+  plot_diagnostics(fits[[name]], analysis_data, label)
+}
+```
+
+```{r compare-manual-omissions}
+comparisons <- do.call(rbind, lapply(names(omissions), function(term) {
+  reduced_fit <- omissions[[term]]
+  nested_test <- anova(reduced_fit, final_model)
+  data.frame(
+    omission = term,
+    delta_AIC = AIC(reduced_fit) - AIC(final_model),
+    F = nested_test$F[2],
+    p = nested_test$`Pr(>F)`[2],
+    ratio = coverage_ratios(reduced_fit)["Ratio of income ratios", "ratio"]
+  )
+}))
+knitr::kable(
+  comparisons, digits = 5,
+  caption = "Table 4. One-at-a-time omissions versus the full model. Positive AIC differences favour retaining the term."
+)
+knitr::kable(
+  as.data.frame(coef(summary(final_model))), digits = 5,
+  caption = "Table 5. Final OLS estimates on the log-coverage scale."
+)
+```
+
+```{r final-control-residuals, fig.width=8, fig.height=3.6, fig.cap="Figure 3. Standardized residuals against the transformed debt and asset controls in the final model."}
+# Residual spread improves, but the lower Q-Q tail and patterns near zero
+# income and at high debt remain. Survey clustering may induce dependence
+# even with one record per family. The ordinary intervals assume independent errors.
+par(mfrow = c(1, 2), mar = c(4, 4, 1, 1))
+residuals <- rstandard(final_model)
+control_axes <- c(
+  sqrt_debt = "Square-root debt (scaled)",
+  log_assets = "Shifted log financial assets (scaled)"
+)
+for (term in names(control_axes)) {
+  predictor <- analysis_data[[term]]
+  plot(predictor, residuals, pch = 16, cex = .45, col = "#24496765",
+       xlab = control_axes[[term]], ylab = "Standardized residual")
+  abline(h = 0, lty = 2)
+  lines(lowess(predictor, residuals), col = "#A5481B", lwd = 2)
+}
+```
+
+### Influence screens
+
+```{r influence-screens}
+screen_influence <- function(fit) {
+  n <- nobs(fit)
+  k <- fit$rank
+  coefficient_flags <- abs(dfbetas(fit)) > 2 / sqrt(n)
+  interaction_column <- endsWith(colnames(coefficient_flags), ":childrenYes")
+  stopifnot(sum(interaction_column) == 1L)
+  c(
+    Cook = sum(cooks.distance(fit) > qf(.5, k, df.residual(fit))),
+    DFFITS = sum(abs(dffits(fit)) > 2 * sqrt(k / n)),
+    `DFBETAS, any coefficient` = sum(rowSums(coefficient_flags) > 0),
+    `DFBETAS, income interaction` = sum(coefficient_flags[, interaction_column])
+  )
+}
+influence_fits <- list(
+  "Part 1 baseline" = baseline_model,
+  "Final shifted-log income" = final_model,
+  "Cube-root income sensitivity" = sensitivity_model
+)
+influence_counts <- t(vapply(influence_fits, screen_influence, numeric(4)))
+knitr::kable(influence_counts,
+             caption="Table 3b. Number of families flagged by each Module 8 influence screen.")
+```
+
+```{r quantitative-vifs}
+design <- model.matrix(final_model)
+design_columns <- design[, colnames(design) != "(Intercept)", drop = FALSE]
+numeric_terms <- c("log_income_c", "sqrt_debt", "log_assets", "age_c", "I(age_c^2)")
+numeric_design <- design_columns[, numeric_terms, drop = FALSE]
+vif <- cbind(
+  "Quantitative columns only" = diag(solve(cor(numeric_design))),
+  "Against all other design columns" = diag(solve(cor(design_columns)))[numeric_terms]
+)
+knitr::kable(
+  vif, digits = 2,
+  caption = "Table 5b. Variance inflation factors for the five quantitative terms."
+)
+```
+
+```{r single-family-deletion}
+# Summarize the largest absolute ratio change with
+# format(max(abs(case_deletion$ratio_change)), digits = 2).
+# Hold the specification fixed and measure the interaction change
+# after removing each family in turn.
+interaction_term <- "log_income_c:childrenYes"
+income_change <- log(101000 / 51000)
+response <- model.response(model.frame(final_model))
+omitted_ratio <- vapply(seq_len(nrow(design)), function(i) {
+  refit <- lm.fit(design[-i, , drop = FALSE], response[-i])
+  unname(exp(income_change * refit$coefficients[interaction_term]))
+}, numeric(1))
+full_sample_ratio <- coverage_ratios(final_model)["Ratio of income ratios", "ratio"]
+case_deletion <- data.frame(
+  family = analysis_data$yy1,
+  income = analysis_data$norminc,
+  standardized_residual = rstandard(final_model),
+  leverage = hatvalues(final_model),
+  cook_distance = cooks.distance(final_model),
+  ratio_change = omitted_ratio - full_sample_ratio
+)
+largest_changes <- order(abs(case_deletion$ratio_change), decreasing = TRUE)
+knitr::kable(
+  head(case_deletion[largest_changes, ], 8), digits = 4,
+  caption = "Table 6. Largest single-family changes in the interaction ratio on omission."
+)
+largest_leverage_and_cook <- unique(c(
+  which.max(case_deletion$leverage), which.max(case_deletion$cook_distance)
+))
+print(case_deletion[largest_leverage_and_cook, ])
+```
+
+## Internal validation
+
+```{r split-families}
+ordered_families <- analysis_data[order(analysis_data$yy1), ]
+set.seed(302)
+train_rows <- sample.int(nrow(ordered_families), floor(0.8 * nrow(ordered_families)))
+train_data <- ordered_families[train_rows, ]
+test_data <- ordered_families[-train_rows, ]
+stopifnot(
+  nrow(train_data) == 1638L,
+  nrow(test_data) == 410L,
+  !any(train_data$yy1 %in% test_data$yy1)
+)
+```
+
+```{r compare-holdout-models}
+# AIC and BIC differences use the full sample. The candidates share one
+# 80/20 split and are refitted on training families before measuring test
+# error on log coverage. All families informed model development.
+validation_fits <- list(
+  "Shifted log, all controls" = final_model,
+  "Shifted log, omit homeownership" = omissions[["homeowner"]],
+  "Cube root, all controls" = sensitivity_model
+)
+stopifnot(all(vapply(validation_fits, same_families, logical(1))))
+
+score_holdout <- function(full_fit) {
+  training_fit <- update(full_fit, data = train_data)
+  test_errors <- test_data$log_coverage - predict(training_fit, newdata = test_data)
+  training_ratio <- coverage_ratios(training_fit)["Ratio of income ratios", ]
+  c(
+    delta_AIC = AIC(full_fit) - AIC(final_model),
+    delta_BIC = BIC(full_fit) - BIC(final_model),
+    test_RMSE = sqrt(mean(test_errors^2)),
+    test_MAE = mean(abs(test_errors)),
+    training_AIC = AIC(training_fit),
+    training_BIC = BIC(training_fit),
+    training_ratio = training_ratio$ratio,
+    training_lower = training_ratio$lower,
+    training_upper = training_ratio$upper
+  )
+}
+validation_results <- t(vapply(validation_fits, score_holdout, numeric(9)))
+stopifnot(all(is.finite(validation_results)))
+
+knitr::kable(
+  validation_results[, c("delta_AIC", "delta_BIC", "test_RMSE")],
+  digits = c(2, 2, 3),
+  col.names = c("ΔAIC (full sample)", "ΔBIC (full sample)", "Test log RMSE"),
+  caption = "Table 4b. Candidate comparison shown on the poster."
+)
+knitr::kable(
+  validation_results[, c("test_MAE", "training_AIC", "training_BIC",
+                         "training_ratio", "training_lower", "training_upper")],
+  digits = c(3, 2, 2, 3, 3, 3),
+  col.names = c("Test log MAE", "Training AIC", "Training BIC",
+                "Training ratio", "95% lower", "95% upper"),
+  caption = "Table 4c. Additional split results. The training contrast is the ratio of income multipliers."
+)
+```
+
+## Answer and sensitivity
+
+```{r final-coverage-ratios}
+# Compare $100,000 with $50,000 usual income, holding controls fixed.
+# The ratio of adjusted geometric-mean coverage multipliers is 0.997
+# (ordinary 95% CI 0.942 to 1.054), giving little evidence of a difference
+# in the proportional association by listed-child status over this range.
+knitr::kable(
+  coverage_ratios(final_model), digits = 4,
+  caption = "Table 7. Adjusted geometric mean coverage ratios and ordinary pointwise 95% confidence intervals."
+)
+```
+
+```{r income-tail-sensitivity}
+# Compare cube-root income and refits excluding the top 1% of incomes.
+# This checks stability without restricting the primary analysis sample.
+cutoff <- unname(quantile(analysis_data$norminc, .99, type = 7))
+trimmed_sample <- analysis_data[analysis_data$norminc <= cutoff, ]
+print(table(analysis_data$children[analysis_data$norminc > cutoff]))
+
+sensitivity_fits <- list(
+  Full_log = final_model,
+  Full_cube = sensitivity_model,
+  Trim_log = update(final_model, data = trimmed_sample),
+  Trim_cube = update(sensitivity_model, data = trimmed_sample)
+)
+sensitivity <- do.call(rbind, lapply(sensitivity_fits, function(fit) {
+  cbind(n = nobs(fit), coverage_ratios(fit)["Ratio of income ratios", , drop = FALSE])
+}))
+knitr::kable(
+  sensitivity, digits = 4,
+  caption = "Table 8. Same income and child-group contrast under each sensitivity specification."
+)
+```

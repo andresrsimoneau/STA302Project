@@ -1,3 +1,5 @@
+# Final-model and sensitivity diagnostics for the RStudio Plots pane.
+# See export-poster.R to regenerate poster figures and Table 1.
 source("statistical modeling.R")
 
 plot_diagnostics <- function(fit, data, label) {
