@@ -1,7 +1,4 @@
-# Open STA302Project.Rproj, then run this file in RStudio.
-# Five figures: four core grids and one influence grid.
-# You can run one numbered section at a time.
-# Keep the full-range plots; only the overall grid includes a zoom.
+
 source("statistical modeling.R")
 
 # Amounts are displayed in millions of 2025 dollars.
